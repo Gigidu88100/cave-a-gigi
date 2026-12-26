@@ -4,13 +4,14 @@ const sb=supabase.createClient(SB_URL,SB_KEY,{auth:{persistSession:true,autoRefr
 const Q=s=>document.querySelector(s),E=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const clone=o=>JSON.parse(JSON.stringify(o));
 const canon=o=>Array.isArray(o)?'['+o.map(canon)+']':o&&typeof o==='object'?'{'+Object.keys(o).sort().map(k=>JSON.stringify(k)+':'+canon(o[k]))+'}':JSON.stringify(o);
-let ME=null,CUR=null,BASE=null,muted=false,timer=null,hold=false,recov=false,listening=false,chain=Promise.resolve();
+let ME=null,CUR=null,BASE=null,muted=false,timer=null,hold=false,recov=false,listening=false,stage='',chain=Promise.resolve();
 const _set=Storage.prototype.setItem;
 Storage.prototype.setItem=function(k,v){_set.call(this,k,v);if(k==='cave_v4'&&!muted&&CUR)sched()};
 const setSt=(t,ok)=>{const e=Q('#sy');if(e)e.innerHTML='<span style="color:'+(ok?'#639922':'#ba7517')+'">●</span> '+E(t)};
 const queue=f=>(chain=chain.then(f,f));
 const typing=()=>/^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement||{}).tagName||'');
-const fail=e=>{console.warn(e);setSt(navigator.onLine?'Erreur de synchronisation':'Hors ligne : synchronisé plus tard',0)};
+const emsg=e=>(e&&(e.message||e.details||e.hint||e.code))||String(e);
+const fail=e=>{console.warn(e);setSt(navigator.onLine?'Erreur de synchronisation : '+emsg(e):'Hors ligne : synchronisé plus tard',0)};
 const saveBase=()=>{try{_set.call(localStorage,'gigi_base',JSON.stringify({cave:CUR.id,rev:CUR.rev,data:BASE}))}catch(e){}};
 function merge(base,loc,rem){
  const bs=base||{racks:[],bottles:[],hist:[],wish:[]},M=clone(rem);
@@ -60,18 +61,23 @@ async function pull(){
 }
 function sched(){clearTimeout(timer);setSt('Modifications en attente…',0);timer=setTimeout(()=>queue(()=>push().catch(fail)),1500)}
 async function boot(){
- await sb.rpc('accept_invites');
+ stage='invitations';
+ const inv=await sb.rpc('accept_invites');
+ if(inv.error)throw inv.error;
+ stage='lecture des membres';
  const{data:mem,error}=await sb.from('cave_members').select('cave_id,role');
  if(error)throw error;
  let cid;
- if(!mem.length){const r=await sb.rpc('create_cave',{n:'La cave à gigi'});if(r.error)throw r.error;cid=r.data}
+ if(!mem.length){stage='création de la cave';const r=await sb.rpc('create_cave',{n:'La cave à gigi'});if(r.error)throw r.error;cid=r.data}
  else{mem.sort((a,b)=>(a.role==='owner')-(b.role==='owner'));cid=mem[0].cave_id}
+ stage='lecture de la cave';
  const{data:row,error:e2}=await sb.from('caves').select('id,rev,data').eq('id',cid).single();
  if(e2)throw e2;
  CUR={id:cid,rev:row.rev};
  const has=row.data&&row.data.racks,local=clone(S);
  let base=null;try{const b=JSON.parse(localStorage.getItem('gigi_base')||'null');if(b&&b.cave===cid)base=b.data}catch(e){}
  let target;
+ stage='fusion des données';
  if(!has){BASE={};target=local}
  else{
   BASE=clone(row.data);
@@ -79,8 +85,11 @@ async function boot(){
   else if(local.bottles&&local.bottles.length&&confirm('Fusionner la cave de cet appareil avec la cave partagée ?\nOK = fusionner, Annuler = garder uniquement la cave partagée'))target=merge(null,local,row.data);
   else target=row.data;
  }
+ stage='affichage';
  apply(target);
+ stage='envoi vers le serveur';
  if(canon(target)!==canon(BASE))await push();else{saveBase()}
+ stage='';
 }
 function listen(){
  if(listening)return;listening=true;
@@ -108,16 +117,20 @@ document.addEventListener('click',async ev=>{
  if(a==='out'){await sb.auth.signOut();location.reload()}
  if(a==='inv'){const e=Q('#ie').value.trim().toLowerCase(),m=Q('#im');if(!e){m.textContent='Saisissez une adresse';return}
   const{data,error}=await sb.rpc('invite',{c:CUR.id,em:e});
-  m.textContent=error?'Invitation impossible':data==='added'?'Ajouté à la cave':'Invitation en attente : cette personne doit avoir un compte';acct()}
+  m.textContent=error?'Invitation impossible : '+emsg(error):data==='added'?'Ajouté à la cave':'Invitation en attente : cette personne doit avoir un compte';acct()}
  if(a==='rm'){await sb.rpc('remove_member',{c:CUR.id,u:b.dataset.u});acct()}
  if(a==='pw'){const p=Q('#np').value,m=Q('#pm');if(p.length<12){m.textContent='12 caractères minimum';return}
   const{error}=await sb.auth.updateUser({password:p});m.textContent=error?'Échec : '+error.message:'Mot de passe modifié';if(!error){Q('#np').value='';recov=false}}
 });
 async function start(session){
  ME=session.user;
- const ok=await Promise.race([boot().then(()=>true).catch(e=>{console.warn(e);return false}),new Promise(r=>setTimeout(()=>r(false),9000))]);
+ let err='';
+ const ok=await Promise.race([
+  boot().then(()=>true).catch(e=>{console.warn(e);err=(stage?stage+' : ':'')+emsg(e);return false}),
+  new Promise(r=>setTimeout(()=>{err=(stage?stage+' : ':'')+'délai dépassé';r(false)},9000))
+ ]);
  document.documentElement.classList.remove('locked');
- if(ok){setSt('Synchronisé',1);listen();acct()}else setSt('Hors ligne : cave locale',0);
+ if(ok){setSt('Synchronisé',1);listen();acct()}else setSt('Hors ligne : cave locale'+(err?' — '+err:''),0);
 }
 Q('#gf').addEventListener('submit',async ev=>{ev.preventDefault();const m=Q('#gm');m.textContent='Connexion…';
  const{data,error}=await sb.auth.signInWithPassword({email:Q('#ge').value.trim().toLowerCase(),password:Q('#gp').value});
